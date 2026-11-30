@@ -109,6 +109,28 @@ leave runs without receipts. Do not use chain length as proof that every
 trigger or source revision was witnessed. See the official
 [GitHub concurrency contract](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax).
 
+## SCITT action-receipt profile
+
+`szl_ci_witness.scitt_profile` projects one witness chain record into a JSON
+profile of IETF SCITT AI-Agent Action Receipts
+([draft-noa-scitt-ai-agent-receipt-01](https://datatracker.ietf.org/doc/draft-noa-scitt-ai-agent-receipt/),
+Aug 2026, Standards Track). The CI witness is the acting agent; the recorded
+test-step outcome is its action, carried as SCITT-shaped claims (`iss`,
+`sub`, `cti`, action type, payload). This is a JSON profile of the draft's
+claim roles, not a COSE/CBOR implementation and not a transparency service.
+
+The verifier is deny-first and allowlist-total: every claim, envelope key,
+action type and evidence key it accepts is listed in the module, and anything
+outside an allowlist fails closed with a `SCITT_HOLD_*` verdict. The payload
+digest and the witness chain linkage are both recomputed on verification, so
+a tamper-and-rehash attack still fails on the chain. A credential fragment
+in any claim is refused, never stripped. Receipts remain
+**UNSIGNED_HONEST**; a fabricated signature or tier is rejected rather than
+interpreted. `run_conformance()` executes the full negative-conformance case
+table (15 mutation classes, every one must fail closed) and seals the result
+in a wall-clock-free digest receipt. An accepted envelope means the local
+shape, digests and chain linkage recomputed exactly — never trust.
+
 ## Doctrine
 
 - Verify predecessors before appending; retain the preceding bytes.
