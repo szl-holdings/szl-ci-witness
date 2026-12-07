@@ -21,7 +21,7 @@ Homepage = "https://github.com/szl-holdings/szl-ci-witness"
 Source = "https://github.com/szl-holdings/szl-ci-witness"
 Issues = "https://github.com/szl-holdings/szl-ci-witness/issues"
 Changelog = "https://github.com/szl-holdings/szl-ci-witness/releases"
-Hugging Face = "https://huggingface.co/SZLHOLDINGS"
+"Hugging Face" = "https://huggingface.co/SZLHOLDINGS"
 
 
 [tool.setuptools.packages.find]
