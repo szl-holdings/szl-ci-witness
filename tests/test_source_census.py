@@ -6,6 +6,7 @@ import json
 import shlex
 import tarfile
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -141,18 +142,24 @@ class SourceCensusTests(unittest.TestCase):
         limit = int(argv[argv.index('--max-repos') + 1])
         self.assertGreaterEqual(limit, 222)  # Public inventory observed 2026-12-10.
 
+        lock = threading.Lock()
+
         def audit(repo, *args):
+            # Mock.call_count can lose increments when all three workers call it.
+            with lock:
+                audited.append(repo['full_name'])
             return {'repository': repo['full_name'], 'status': 'COMPLETE_AT_REVISION'}
 
         for count, reason in ((limit, None), (limit + 1, 'REPOSITORY_LIMIT_EXCEEDED'),
                               (0, 'EMPTY_INVENTORY')):
             with self.subTest(count=count), tempfile.TemporaryDirectory() as folder:
+                audited = []
                 out = Path(folder) / 'output'
                 argv[argv.index('--output') + 1] = str(out)
                 repos = [{'id': i, 'full_name': f'org/r{i}'} for i in range(count)]
                 with (patch.object(census.sys, 'argv', argv),
                       patch.object(census, 'inventory', return_value=repos),
-                      patch.object(census, 'audit_repo', side_effect=audit) as audited,
+                      patch.object(census, 'audit_repo', audit),
                       patch.object(census.sys, 'stdout', io.StringIO()),
                       patch.object(census.sys, 'stderr', io.StringIO()) as stderr):
                     exit_code = census.main()
@@ -160,7 +167,9 @@ class SourceCensusTests(unittest.TestCase):
                 self.assertEqual(report['repository_limit'], limit)
                 self.assertEqual(report['inventory_count'], count)
                 self.assertEqual(report['repository_count'], 0 if reason else count)
-                self.assertEqual(audited.call_count, 0 if reason else count)
+                expected = [] if reason else [repo['full_name'] for repo in repos]
+                self.assertCountEqual(audited, expected)
+                self.assertCountEqual([row['repository'] for row in report['repositories']], expected)
                 self.assertEqual(exit_code, 2 if reason else 0)
                 self.assertEqual(report['complete'], reason is None)
                 if reason:
