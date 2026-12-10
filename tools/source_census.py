@@ -435,10 +435,15 @@ def main() -> int:
     args.output.mkdir(parents=True, exist_ok=False)
     token = os.getenv('GH_TOKEN')
     report: dict[str, Any] = {'schema': 'szl.source-census/v1', 'started_at': utc(), 'organization': args.org, 'scope': 'PUBLIC_DEFAULT_BRANCH_SNAPSHOTS_INCLUDING_ARCHIVED', 'manual_file_review': False, 'runtime_certification': False, 'private_repository_coverage': 'NOT_COLLECTED', 'repositories': [], 'auditor_python': sys.version.split()[0], 'collector_source_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), 'archive_cap_bytes': args.archive_mib * 1024 * 1024}
+    report['repository_limit'] = args.max_repos
     try:
         repos = inventory(args.org, token)
+        report['inventory_count'] = len(repos)
         initial_inventory = inventory_identity(repos)
         if not repos or len(repos) > args.max_repos:
+            report['fatal_code'] = 'EMPTY_INVENTORY' if not repos else 'REPOSITORY_LIMIT_EXCEEDED'
+            print(f"{report['fatal_code']}: observed {len(repos)}, limit {args.max_repos}",
+                  file=sys.stderr)
             raise CensusError('repository count is outside explicit budget')
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
             futures = [pool.submit(audit_repo, repo, args.output, token, args.retain_review_archives, args.archive_mib * 1024 * 1024, args.with_ci) for repo in repos]
@@ -455,7 +460,14 @@ def main() -> int:
     report['totals'] = {key: sum(r.get(key, 0) for r in report['repositories']) for key in ('tracked_blobs', 'verified_blobs', 'analyzed_text', 'bytes_read', 'unpinned_action_references', 'archive_export_transform_fallbacks')}
     report['repository_count'] = len(report['repositories'])
     (args.output / 'census.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-    lines = ['# SZL exact-revision public source census', '', 'Automated static coverage; not manual review, a vulnerability verdict, a benchmark, or production acceptance.', '', f"Complete coverage: {report['complete']}. Repositories observed: {report['repository_count']}.", '', '| Repository | State | Verified / tracked blobs | Source files | Tests | Workflows |', '|---|---|---:|---:|---:|---:|']
+    lines = ['# SZL exact-revision public source census', '',
+             'Automated static coverage; not manual review, a vulnerability verdict, a benchmark, or production acceptance.', '',
+             f"Complete coverage: {report['complete']}. Repositories processed: {report['repository_count']}.", '']
+    if 'fatal_code' in report:
+        lines.extend([f"Inventory: {report['inventory_count']}, limit: {report['repository_limit']}, "
+                      f"reason: {report['fatal_code']}.", ''])
+    lines.extend(['| Repository | State | Verified / tracked blobs | Source files | Tests | Workflows |',
+                  '|---|---|---:|---:|---:|---:|'])
     for r in report['repositories']:
         c = r.get('categories', {})
         lines.append(f"| {r['repository']} | {r['status']} | {r.get('verified_blobs', 0)}/{r.get('tracked_blobs', 0)} | {c.get('source', 0)} | {c.get('test', 0)} | {c.get('workflow', 0)} |")
