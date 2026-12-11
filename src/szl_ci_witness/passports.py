@@ -1,5 +1,3 @@
-[Reading 155 lines from start (total: 155 lines, 0 remaining)]
-
 # SPDX-License-Identifier: Apache-2.0
 # Â© 2026 SZL Holdings Â· Stephen P. Lutar
 """Scoped, non-composable-by-accident passports for CI witness runs.
@@ -17,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, Final, List, Optional
@@ -73,6 +72,8 @@ class Passport:
     @classmethod
     def from_json(cls, raw: str) -> "Passport":
         obj = json.loads(raw)
+        if not isinstance(obj, dict):
+            raise ValueError("passport must be a JSON object")
         allowed = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
         unknown = set(obj) - allowed
         if unknown:
@@ -89,6 +90,10 @@ def issue_passport(
     created_at: int,
     expires_at: int,
 ) -> Passport:
+    if not isinstance(subject_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", subject_sha256) is None:
+        raise ValueError("invalid subject digest")
+    if type(created_at) is not int or type(expires_at) is not int:
+        raise ValueError("invalid timestamps")
     if kind not in KINDS:
         raise ValueError("unknown kind")
     if not scope or any(s not in _ACTIONS[kind] for s in scope):
@@ -109,37 +114,48 @@ def verify_passport(
     subject_available: Optional[bool] = True,
 ) -> Dict[str, str]:
     now = int(time.time()) if now is None else now
+    if (not isinstance(p, Passport) or type(now) is not int
+            or type(p.created_at) is not int or type(p.expires_at) is not int
+            or any(not isinstance(v, str) for v in
+                   (p.schema, p.kind, p.subject_sha256, p.issuer, p.passport_id))
+            or any(not isinstance(v, list) or any(not isinstance(x, str) for x in v)
+                   for v in (p.scope, p.non_claims))):
+        return {"verdict": FAIL, "reason": "malformed passport"}
+    if p.passport_id != _digest(p):
+        return {"verdict": FAIL, "reason": "digest mismatch (tamper)"}
+    if re.fullmatch(r"[0-9a-f]{64}", p.subject_sha256) is None:
+        return {"verdict": HELD, "reason": "invalid subject digest"}
     if subject_available is None:
         return {"verdict": UNKNOWN, "reason": "subject availability unknown"}
-    if subject_available is False:
-        return {"verdict": HELD, "reason": "subject missing or expired artifact"}
+    if subject_available is not True:
+        return {"verdict": HELD, "reason": "subject missing or unavailable"}
     if p.schema != SCHEMA or p.kind not in KINDS:
         return {"verdict": HELD, "reason": "schema or kind unsupported"}
-    if not p.scope or any(s not in _ACTIONS[p.kind] for s in p.scope):
+    if not p.scope or any(x not in _ACTIONS[p.kind] for x in p.scope):
         return {"verdict": HELD, "reason": "empty or invalid scope"}
     if not p.non_claims or not set(_MANDATORY_NON_CLAIMS[p.kind]) <= set(p.non_claims):
         return {"verdict": HELD, "reason": "non_claims missing mandatory entries"}
-    if p.expires_at <= now:
-        return {"verdict": HELD, "reason": "passport expired"}
-    if p.passport_id != _digest(p):
-        return {"verdict": FAIL, "reason": "digest mismatch (tamper)"}
+    if not p.created_at <= now < p.expires_at:
+        return {"verdict": HELD, "reason": "passport outside validity window"}
     return {"verdict": PASS, "reason": "shape, digest and scope valid; no trust implied"}
 
 
 def compose(a: Passport, b: Passport, now: Optional[int] = None,
             subject_available: Optional[bool] = True) -> Dict[str, Any]:
+    now = int(time.time()) if now is None else now
     va, vb = verify_passport(a, now, subject_available), verify_passport(b, now, subject_available)
     for v in (va, vb):
         if v["verdict"] != PASS:
             return {"verdict": HELD if v["verdict"] in (HELD, UNKNOWN) else FAIL,
                     "reason": "input not PASS: " + v["reason"]}
+    if a.subject_sha256 != b.subject_sha256:
+        return {"verdict": HELD, "reason": "subject mismatch"}
     scope = sorted(set(a.scope) & set(b.scope))
     if not scope:
         return {"verdict": HELD, "reason": "empty scope intersection; no composed passport"}
-    now = int(time.time()) if now is None else now
     p = issue_passport(a.kind if a.kind == b.kind else "ci_run",
                        scope, sorted(set(a.non_claims) | set(b.non_claims)),
-                       a.subject_sha256 if a.subject_sha256 == b.subject_sha256 else sha256_hex(a.subject_sha256 + b.subject_sha256),
+                       a.subject_sha256,
                        a.issuer + "+" + b.issuer,
                        max(a.created_at, b.created_at), min(a.expires_at, b.expires_at))
     return {"verdict": PASS, "passport": json.loads(p.to_json()),
@@ -153,6 +169,3 @@ if __name__ == "__main__":
     dep = issue_passport("deploy", ["deploy:prod"], [], subj, "demo", now, now + 60)
     print(json.dumps({"verify_eval": verify_passport(ev, now),
                       "compose_eval_deploy": compose(ev, dep, now)}, indent=2, sort_keys=True))
-",
-  
-[executed on device: betterwithage (0db48ea2-42bb-4903-be97-0244dd293851)]
