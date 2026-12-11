@@ -3,8 +3,10 @@ import hashlib
 import importlib.util
 import io
 import json
+import shlex
 import tarfile
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -131,6 +133,49 @@ class SourceCensusTests(unittest.TestCase):
     def test_redirects_are_rejected_instead_of_forwarding_auth(self):
         with self.assertRaises(census.CensusError):
             census.NoRedirect().redirect_request(None, None, 302, '', {}, 'https://evil.invalid')
+
+    def test_hosted_inventory_budget_is_inclusive_and_never_truncates(self):
+        workflow = Path(__file__).resolve().parents[1] / '.github/workflows/source-census.yml'
+        command = next(line for line in workflow.read_text(encoding='utf-8').splitlines()
+                       if 'run: python -S tools/source_census.py ' in line)
+        argv = shlex.split(command.split('run: python -S ', 1)[1])
+        limit = int(argv[argv.index('--max-repos') + 1])
+        self.assertGreaterEqual(limit, 222)  # Public inventory observed 2026-12-10.
+
+        lock = threading.Lock()
+
+        def audit(repo, *args):
+            # Mock.call_count can lose increments when all three workers call it.
+            with lock:
+                audited.append(repo['full_name'])
+            return {'repository': repo['full_name'], 'status': 'COMPLETE_AT_REVISION'}
+
+        for count, reason in ((limit, None), (limit + 1, 'REPOSITORY_LIMIT_EXCEEDED'),
+                              (0, 'EMPTY_INVENTORY')):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as folder:
+                audited = []
+                out = Path(folder) / 'output'
+                argv[argv.index('--output') + 1] = str(out)
+                repos = [{'id': i, 'full_name': f'org/r{i}'} for i in range(count)]
+                with (patch.object(census.sys, 'argv', argv),
+                      patch.object(census, 'inventory', return_value=repos),
+                      patch.object(census, 'audit_repo', audit),
+                      patch.object(census.sys, 'stdout', io.StringIO()),
+                      patch.object(census.sys, 'stderr', io.StringIO()) as stderr):
+                    exit_code = census.main()
+                report = json.loads((out / 'census.json').read_text(encoding='utf-8'))
+                self.assertEqual(report['repository_limit'], limit)
+                self.assertEqual(report['inventory_count'], count)
+                self.assertEqual(report['repository_count'], 0 if reason else count)
+                expected = [] if reason else [repo['full_name'] for repo in repos]
+                self.assertCountEqual(audited, expected)
+                self.assertCountEqual([row['repository'] for row in report['repositories']], expected)
+                self.assertEqual(exit_code, 2 if reason else 0)
+                self.assertEqual(report['complete'], reason is None)
+                if reason:
+                    self.assertEqual(report['fatal_code'], reason)
+                    self.assertIn(reason, stderr.getvalue())
+                    self.assertIn(reason, (out / 'SUMMARY.md').read_text(encoding='utf-8'))
 
     def test_inventory_paginates_and_keeps_archived_public_repos(self):
         row = {'id': 1, 'name': 'r', 'full_name': 'szl-holdings/r', 'private': False, 'archived': True, 'owner': {'login': 'szl-holdings'}}
