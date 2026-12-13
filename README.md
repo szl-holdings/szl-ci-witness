@@ -21,6 +21,10 @@ version, timestamp — chained to the previous run. Anyone can recompute the
 chain offline. Regressions and fixes are detected from the linkage, not from
 dashboards.
 
+## Scope and data boundary
+
+Redirect security verification uses synthetic-only negative fixtures, without contacting a provider or handling real secrets. The recorded scope is test-step outcome, not an assertion that every workflow job succeeded.
+
 ## Why
 
 The next run restores the preceding Actions artifact, verifies its hashes
@@ -137,6 +141,14 @@ shape, digests and chain linkage recomputed exactly — never trust.
 - Failures are recorded, never hidden.
 - Timestamps are reported, never backfilled.
 - Python 3.11+, standard library only.
+
+## What this is NOT
+
+- Receipts remain UNSIGNED_HONEST; the CI witness is not a release signer.
+- Redirect safety does not make an artifact genuine; original run identity, attempt, archive member and terminal hash-chain checks still apply.
+- Pull requests and tag dispatches run tests but do not publish trusted branch history.
+- The redirect policy does not grant permission to broaden network egress.
+- The legacy `record` command accepts caller counts; `record-junit` is the measured CI path, and guessed counts or dashboard colors are not substitutes for the JUnit report.
 
 ## License
 
