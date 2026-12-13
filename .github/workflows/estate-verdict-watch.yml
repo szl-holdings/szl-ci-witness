@@ -1,0 +1,34 @@
+name: Estate verdict watch
+
+# Nightly head-SHA-bound CI verdict sweep for every active repo in the
+# org (DEC12B CI-enforcement inventory, automated). Read-only witness:
+# badges are not enforcement; this measures enforcement and chains it.
+
+on:
+  schedule:
+    - cron: "30 4 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    name: Head-SHA-bound verdict sweep
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run verdict watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python tools/estate_verdict_watch.py
+      - name: Upload chained verdicts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verdicts-jsonl
+          path: verdicts.jsonl
+          if-no-files-found: error
+          retention-days: 90
