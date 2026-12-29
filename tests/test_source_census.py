@@ -156,10 +156,14 @@ class SourceCensusTests(unittest.TestCase):
                 audited = []
                 out = Path(folder) / 'output'
                 argv[argv.index('--output') + 1] = str(out)
-                repos = [{'id': i, 'full_name': f'org/r{i}'} for i in range(count)]
+                repos = [{'id': i, 'full_name': f'org/r{i}', 'default_branch': 'main'} for i in range(count)]
+                heads = {r['full_name']: {'full_name': r['full_name'], 'branch': 'main',
+                                          'revision': 'a' * 40} for r in repos}
                 with (patch.object(census.sys, 'argv', argv),
                       patch.object(census, 'inventory', return_value=repos),
                       patch.object(census, 'audit_repo', audit),
+                      patch.object(census, 'public_heads', return_value=heads),
+                      patch.object(census, 'require_rest_budget', return_value={'contract_fixture': True}),
                       patch.object(census.sys, 'stdout', io.StringIO()),
                       patch.object(census.sys, 'stderr', io.StringIO()) as stderr):
                     exit_code = census.main()
