@@ -170,6 +170,180 @@ def api(path: str, token: str | None) -> Any:
     return json.loads(fetch('https://api.github.com' + path, token=token))
 
 
+def parse_public_head_page(payload, org):
+    def fail(message):
+        raise CensusError(message)
+    if not isinstance(payload, dict) or not isinstance(org, str) or not NAME.fullmatch(org):
+        fail('invalid organization or response')
+    errors = payload.get('errors')
+    if errors is not None and (not isinstance(errors, list) or errors):
+        fail('GraphQL errors')
+    if set(payload) - {'data', 'errors'}:
+        fail('unexpected response fields')
+    data = payload.get('data')
+    if not isinstance(data, dict) or set(data) != {'organization'}:
+        fail('missing data')
+    organization = data['organization']
+    if not isinstance(organization, dict) or set(organization) != {'login', 'repositories'}:
+        fail('invalid organization')
+    if not isinstance(organization['login'], str) or organization['login'].casefold() != org.casefold():
+        fail('organization mismatch')
+    repositories = organization['repositories']
+    if not isinstance(repositories, dict) or set(repositories) != {'totalCount', 'nodes', 'pageInfo'}:
+        fail('invalid repositories')
+    total = repositories['totalCount']
+    nodes = repositories['nodes']
+    page_info = repositories['pageInfo']
+    if type(total) is not int or total < 0 or not isinstance(nodes, list) or len(nodes) > 100:
+        fail('invalid repository count or nodes')
+    if not isinstance(page_info, dict) or set(page_info) != {'hasNextPage', 'endCursor'}:
+        fail('invalid pageInfo')
+    has_next = page_info['hasNextPage']
+    cursor = page_info['endCursor']
+    if type(has_next) is not bool or (cursor is not None and (not isinstance(cursor, str) or not cursor)):
+        fail('invalid pagination')
+    if (has_next and cursor is None) or (not nodes and (has_next or cursor is not None)) or len(nodes) > total:
+        fail('impossible pagination')
+    rows = []
+    seen = set()
+    for node in nodes:
+        if not isinstance(node, dict) or set(node) != {'nameWithOwner', 'isPrivate', 'isEmpty', 'defaultBranchRef'}:
+            fail('invalid repository node')
+        full_name = node['nameWithOwner']
+        private = node['isPrivate']
+        empty = node['isEmpty']
+        ref = node['defaultBranchRef']
+        if type(private) is not bool or type(empty) is not bool or private or not isinstance(full_name, str):
+            fail('invalid repository visibility or name')
+        parts = full_name.split('/')
+        if len(parts) != 2 or parts[0].casefold() != org.casefold() or not NAME.fullmatch(parts[0]) or not NAME.fullmatch(parts[1]):
+            fail('invalid or other-org repository')
+        if full_name.casefold() in seen:
+            fail('duplicate repository')
+        seen.add(full_name.casefold())
+        if empty:
+            if ref is not None:
+                fail('empty repository has a ref')
+            rows.append({'full_name': full_name, 'branch': None, 'revision': None})
+            continue
+        if not isinstance(ref, dict) or set(ref) != {'name', 'target'}:
+            fail('missing default branch')
+        branch = ref['name']
+        target = ref['target']
+        if not isinstance(branch, str) or not branch or any(ord(c) < 32 for c in branch) or not isinstance(target, dict) or set(target) != {'oid'}:
+            fail('invalid default branch')
+        revision = target['oid']
+        if not isinstance(revision, str) or not sha40(revision):
+            fail('invalid revision')
+        rows.append({'full_name': full_name, 'branch': branch, 'revision': revision})
+    return {'rows': rows, 'total': total, 'has_next': has_next, 'cursor': cursor}
+
+PUBLIC_HEAD_QUERY = """
+query PublicCensusHeads($org: String!, $after: String) {
+  organization(login: $org) {
+    login
+    repositories(first: 100, after: $after, privacy: PUBLIC,
+                 orderBy: {field: NAME, direction: ASC}) {
+      totalCount
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        nameWithOwner isPrivate isEmpty
+        defaultBranchRef { name target { ... on Commit { oid } } }
+      }
+    }
+  }
+}
+"""
+
+
+def public_head_request(org: str, after: str | None, token: str | None) -> Any:
+    """Only this fixed public read query is posted; credentials never leave GitHub."""
+    if not token:
+        raise CensusError('batched public heads require an API credential')
+    if not isinstance(org, str) or NAME.fullmatch(org) is None:
+        raise CensusError('invalid public-head organization')
+    if after is not None and (not isinstance(after, str) or not 1 <= len(after) <= 2048):
+        raise CensusError('invalid public-head cursor')
+    body = json.dumps({'query': PUBLIC_HEAD_QUERY,
+                       'variables': {'org': org, 'after': after}}).encode('utf-8')
+    request = urllib.request.Request(
+        'https://api.github.com/graphql', data=body,
+        headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
+                 'User-Agent': 'SZL-Source-Census/1',
+                 'Accept': 'application/vnd.github+json'})
+    opener = urllib.request.build_opener(NoRedirect())
+    try:
+        with opener.open(request, timeout=40) as response:
+            raw = response.read(MAX_JSON + 1)
+    except urllib.error.HTTPError as exc:
+        raise CensusError(f'PUBLIC_HEAD_HTTP_{exc.code}') from None
+    except (urllib.error.URLError, TimeoutError):
+        raise CensusError('public-head transport unavailable') from None
+    if len(raw) > MAX_JSON:
+        raise CensusError('public-head response byte budget exceeded')
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise CensusError('public-head response is not JSON') from None
+
+
+def public_heads(org: str, token: str | None) -> dict[str, dict]:
+    """Collect complete, stable-size public pages; never accept partial GraphQL data."""
+    result: dict[str, dict] = {}
+    canonical: set[str] = set()
+    cursors: set[str] = set()
+    after = None
+    expected_total = None
+    for _ in range(20):
+        page = parse_public_head_page(public_head_request(org, after, token), org)
+        if expected_total is None:
+            expected_total = page['total']
+        if page['total'] != expected_total:
+            raise CensusError('public-head inventory count changed between pages')
+        for row in page['rows']:
+            name = row['full_name']
+            if name.casefold() in canonical:
+                raise CensusError('duplicate repository across public-head pages')
+            canonical.add(name.casefold())
+            result[name] = row
+        if not page['has_next']:
+            if len(result) != expected_total:
+                raise CensusError('public-head pagination is incomplete')
+            return result
+        cursor = page['cursor']
+        if not page['rows'] or cursor in cursors or len(result) >= expected_total:
+            raise CensusError('public-head pagination did not advance')
+        cursors.add(cursor)
+        after = cursor
+    raise CensusError('public-head pagination limit reached')
+
+
+def require_public_heads(repos: list[dict], heads: dict[str, dict]) -> None:
+    """Cross-check GraphQL names and branches against the independent REST inventory."""
+    if set(heads) != {r['full_name'] for r in repos}:
+        raise CensusError('public-head inventory differs from REST inventory')
+    for repo in repos:
+        row = heads[repo['full_name']]
+        if row['revision'] is not None and row['branch'] != repo['default_branch']:
+            raise CensusError('public default branch differs between providers')
+
+
+def require_rest_budget(token: str | None, repo_count: int, with_ci: bool) -> dict:
+    """An admission floor, not a promise: fallbacks and extra CI pages still cost requests."""
+    data = api('/rate_limit', token)
+    core = data.get('resources', {}).get('core', {}) if isinstance(data, dict) else {}
+    if any(type(core.get(k)) is not int or core[k] < 0
+           for k in ('remaining', 'limit', 'reset')):
+        raise CensusError('REST budget observation unavailable')
+    minimum = repo_count * (2 if with_ci else 1) + 32
+    receipt = {'minimum_request_floor': minimum, 'remaining_before': core['remaining'],
+               'limit': core['limit'], 'reset_epoch': core['reset'],
+               'additional_pages_and_blob_fallbacks': 'NOT_INCLUDED_IN_FLOOR'}
+    if core['remaining'] < minimum:
+        raise CensusError(f'REST_BUDGET_INSUFFICIENT: need at least {minimum}, remaining {core["remaining"]}')
+    return receipt
+
+
 def git_blob_bytes(repo: str, blob_sha: str, token: str | None, cap: int = MAX_TEXT) -> bytes:
     """Read canonical Git-object bytes for a small blob and verify its object identity."""
     data = api(f'/repos/{repo}/git/blobs/{sha40(blob_sha)}', token)
@@ -381,12 +555,13 @@ def scan_archive(archive: Path, entries: list[dict], canonical_loader: Callable[
     return sorted(records.values(), key=lambda r: r['path']), sorted(set(errors))
 
 
-def audit_repo(repo: dict, output: Path, token: str | None, retain: bool, archive_cap: int = MAX_ARCHIVE, with_ci: bool = False) -> dict:
+def audit_repo(repo: dict, output: Path, token: str | None, retain: bool, archive_cap: int = MAX_ARCHIVE, with_ci: bool = False, head_snapshot: dict | None = None) -> dict:
     name, full = repo['name'], repo['full_name']
     result = {'repository': full, 'archived': repo['archived'], 'observed_at': utc(), 'status': 'INCOMPLETE'}
     try:
         ref = urllib.parse.quote(repo['default_branch'], safe='')
-        revision = sha40(api(f'/repos/{full}/commits/{ref}', token)['sha'])
+        revision = (sha40(head_snapshot['revision']) if head_snapshot is not None
+                    else sha40(api(f'/repos/{full}/commits/{ref}', token)['sha']))
         result['revision'] = revision
         entries = tree_entries(full, revision, token)
         result['tree_entries'] = len(entries)
@@ -412,8 +587,9 @@ def audit_repo(repo: dict, output: Path, token: str | None, retain: bool, archiv
                 result['ci'] = source_checks(full, revision, token)
             except Exception as exc:
                 result['ci'] = {'scope': 'INCOMPLETE', 'error_type': type(exc).__name__}
-        result['tip_after_scan'] = sha40(api(f'/repos/{full}/commits/{ref}', token)['sha'])
-        result['tip_moved'] = result['tip_after_scan'] != revision
+        if head_snapshot is None:
+            result['tip_after_scan'] = sha40(api(f'/repos/{full}/commits/{ref}', token)['sha'])
+            result['tip_moved'] = result['tip_after_scan'] != revision
     except Exception as exc:
         result['error_type'] = type(exc).__name__
         result['status'] = 'INCOMPLETE'
@@ -431,6 +607,8 @@ def main() -> int:
     parser.add_argument('--retain-review-archives', action='store_true')
     parser.add_argument('--archive-mib', type=int, default=192, choices=(192, 384, 768))
     parser.add_argument('--with-ci', action='store_true')
+    parser.add_argument('--batch-public-heads', action='store_true',
+                        help='Read exact public heads in bounded GraphQL batches, with REST inventory cross-checks')
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     token = os.getenv('GH_TOKEN')
@@ -445,17 +623,40 @@ def main() -> int:
             print(f"{report['fatal_code']}: observed {len(repos)}, limit {args.max_repos}",
                   file=sys.stderr)
             raise CensusError('repository count is outside explicit budget')
+        heads = None
+        report['head_observation'] = 'PER_REPOSITORY_REST'
+        if args.batch_public_heads:
+            heads = public_heads(args.org, token)
+            require_public_heads(repos, heads)
+            report['head_observation'] = 'BATCHED_GRAPHQL_PUBLIC_DEFAULT_BRANCHES'
+            report['api_budget'] = require_rest_budget(token, len(repos), args.with_ci)
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futures = [pool.submit(audit_repo, repo, args.output, token, args.retain_review_archives, args.archive_mib * 1024 * 1024, args.with_ci) for repo in repos]
+            futures = [pool.submit(audit_repo, repo, args.output, token, args.retain_review_archives, args.archive_mib * 1024 * 1024, args.with_ci,
+                                   heads[repo['full_name']] if heads is not None else None) for repo in repos]
             for future in concurrent.futures.as_completed(futures):
                 row = future.result()
                 report['repositories'].append(row)
                 print(json.dumps({k: row[k] for k in ('repository', 'revision', 'status', 'tracked_blobs', 'verified_blobs', 'error_type') if k in row}), flush=True)
         report['repositories'].sort(key=lambda r: r['repository'].lower())
-        report['inventory_unchanged_at_end'] = initial_inventory == inventory_identity(inventory(args.org, token))
+        final_inventory = inventory(args.org, token)
+        report['inventory_unchanged_at_end'] = initial_inventory == inventory_identity(final_inventory)
+        if args.batch_public_heads:
+            final_heads = public_heads(args.org, token)
+            require_public_heads(final_inventory, final_heads)
+            observed = utc()
+            for row in report['repositories']:
+                tip = final_heads.get(row['repository'], {}).get('revision')
+                row['tip_after_scan'] = tip
+                row['tip_moved'] = tip != row['revision'] if tip is not None and 'revision' in row else None
+                row['tip_observed_at'] = observed
         report['complete'] = report['inventory_unchanged_at_end'] and all(r['status'] == 'COMPLETE_AT_REVISION' for r in report['repositories'])
     except Exception as exc:
         report.update(complete=False, fatal_type=type(exc).__name__)
+        if isinstance(exc, CensusError):
+            report['fatal_error'] = str(exc)
+            if str(exc).startswith('REST_BUDGET_INSUFFICIENT:'):
+                report['fatal_code'] = 'REST_BUDGET_INSUFFICIENT'
+            print(str(exc), file=sys.stderr)
     report['finished_at'] = utc()
     report['totals'] = {key: sum(r.get(key, 0) for r in report['repositories']) for key in ('tracked_blobs', 'verified_blobs', 'analyzed_text', 'bytes_read', 'unpinned_action_references', 'archive_export_transform_fallbacks')}
     report['repository_count'] = len(report['repositories'])
